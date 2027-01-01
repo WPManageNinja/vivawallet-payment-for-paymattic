@@ -51,7 +51,12 @@ class VivaWalletSettings extends BasePaymentMethod
      */
     public static function settingsKeys() : array
     {
-        $slug = 'vivawallet-payment-for-paymattic';
+        // Each settings read comes here. Ask GitHub only one time in a request.
+        static $update = null;
+        if ($update === null) {
+            $update = static::checkForUpdate('vivawallet-payment-for-paymattic');
+        }
+
         return array(
             'payment_mode' => 'test',
             'live_client_id' => '',
@@ -64,7 +69,7 @@ class VivaWalletSettings extends BasePaymentMethod
             'live_api_key' => '',
             'test_merchant_id' => '',
             'live_merchant_id' => '',
-            'update_available' => static::checkForUpdate($slug),
+            'update_available' => $update,
         );
     }
 

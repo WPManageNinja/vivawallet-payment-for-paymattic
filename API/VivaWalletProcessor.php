@@ -24,6 +24,11 @@ require_once VIVAWALLET_PAYMENT_FOR_PAYMATTIC_DIR . '/API/API.php';
 
 class VivaWalletProcessor
 {
+    const SETTLED_STATUSES = ['paid', 'refunded', 'partially-refunded'];
+
+    // Pre-authorization, card refund, void, claim refund and installment refund. Viva can report these with status F.
+    const NON_PAYMENT_TYPES = [1, 4, 7, 13, 18];
+
     public $method = 'vivawallet';
 
     protected $form;
@@ -33,7 +38,6 @@ class VivaWalletProcessor
         new  \VivaWalletPaymentForPaymattic\Settings\VivaWalletElement();
         (new  \VivaWalletPaymentForPaymattic\Settings\VivaWalletSettings())->init();
 
-        add_action('wppayform/payment_success_' . $this->method, array($this, 'handlePaid'), 10, 1);
         add_filter('wppayform/choose_payment_method_for_submission', array($this, 'choosePaymentMethod'), 10, 4);
         add_action('wppayform/form_submission_make_payment_' . $this->method, array($this, 'makeFormPayment'), 10, 6);
         add_action('wppayform_payment_frameless_' . $this->method, array($this, 'handleSessionRedirectBack'));
@@ -41,7 +45,6 @@ class VivaWalletProcessor
         // add_action('wppayform_ipn_vivawallet_action_refunded', array($this, 'handleRefund'), 10, 3);
         add_filter('wppayform/submitted_payment_items_' . $this->method, array($this, 'validateSubscription'), 10, 4);
 
-        // do_actions triggered in API class won't be able to catch if the class is instantiated before above add_actions defined
         (new \VivaWalletPaymentForPaymattic\API\API())->init();
     }
 
@@ -311,182 +314,133 @@ class VivaWalletProcessor
         return $currencyCode[$currency];
     }
 
-    public function handlePaid($data)
-    {
-        if(!$data){
-            return;
-        }
-
-        $orderCode = $data->OrderCode;
-        $transactionId = $data->TransactionId;
-        $cardNumber = (string) $data->CardNumber;
-        $lastFourDigits = substr($cardNumber, -4);
-        $status = $data->StatusId;
-
-        $status = $status == 'F' ? 'paid' : 'failed';
-
-        $transaction = new Transaction();
-        // get the transaction by charge id which is the order code
-        $transaction = $transaction->getTransactionByChargeId($orderCode);
-
-        if (!$transaction || $transaction->payment_method != $this->method || $transaction->status === 'paid') {
-            return;
-        }
-
-        if ($status == $transaction->status) {
-            return;
-        }
-
-        $submission = (new Submission())->getSubmission($transaction->submission_id);
-
-        if ($status == 'failed') {
-            $updateData = [
-                'charge_id' => $orderCode,
-                'status' => 'failed',
-            ];
-            $this->markAsFailed($status, $updateData, $transaction);
-        }
-
-        // Get accessToken to verify the transaction
-        $response = (new API())->makeApiCall('connect/token', [], $submission->form_id, 'POST', true, '');
-      
-        if (isset($response['access_token'])) {
-            $payment = (new API())->makeApiCall('/checkout/v2/transactions/' . $transactionId, [], $submission->form_id, 'GET', false, $response['access_token']);
-            if (isset($payment['error'])) {
-                do_action('wppayform_log_data', [
-                    'form_id' => $submission->form_id,
-                    'submission_id' => $submission->id,
-                    'type' => 'info',
-                    'created_by' => 'PayForm Bot',
-                    'content' => $payment['error']
-                ]);
-                return;
-            } else {
-                // payment varified. make payment paid
-                $updateData = [
-                    'charge_id' => $transactionId,
-                    'payment_note' => maybe_serialize($data),
-                    'card_last_4' => $lastFourDigits,
-                    'status' => $status,
-                    'updated_at' => current_time('mysql')
-                ];
-            
-                do_action('wppayform/form_submission_activity_start', $transaction->form_id);
-                $this->markAsPaid($status, $updateData, $transaction);
-            }
-        } else {
-            do_action('wppayform_log_data', [
-                'form_id' => $submission->form_id,
-                'submission_id' => $submission->id,
-                'type' => 'info',
-                'created_by' => 'PayForm Bot',
-                'content' => $response['error']
-            ]);
-            return;
-        } 
-
-
-    }
     public function handleSessionRedirectBack($data)
     {
-        $orderCode = sanitize_text_field(Arr::get($data, 'ocd'));
-        $status = sanitize_text_field(Arr::get($data, 'wppayform_payment'));
+        // The URL can be forged. Use only the IDs, and get the payment status from the Viva API.
+        $this->confirmPayment(Arr::get($data, 't'), Arr::get($data, 'ocd'));
+    }
 
-        if ($status == 'wpf_success') {
-            $status = 'paid';
-        } else if ($status == 'wpf_failed') {
-            $status = 'failed';
-        } else {
-            $status = 'pending';
+    /**
+     * Get a payment from the Viva API and update the submission that it belongs to.
+     *
+     * @param mixed $vivaTransactionId Viva transaction ID from the return URL or the webhook
+     * @param mixed $orderCode         Viva order code from the return URL or the webhook
+     * @return null|\WP_Error WP_Error when Viva could not verify the payment
+     */
+    public function confirmPayment($vivaTransactionId, $orderCode)
+    {
+        $vivaTransactionId = strtolower(sanitize_text_field($vivaTransactionId));
+        // Keep this a string. MySQL compares charge_id as a number when it gets an integer, and 0 then matches other rows.
+        $orderCode = sanitize_text_field($orderCode);
+        if (!wp_is_uuid($vivaTransactionId) || !ctype_digit($orderCode)) {
+            return null;
         }
 
-        $transaction = new Transaction();
-        // get the transaction by charge id which is the order code in this case
-        $transaction = $transaction->getTransactionByChargeId($orderCode);
-
-        if (!$transaction || $transaction->payment_method != $this->method || $transaction->status === 'paid') {
-            return;
-        }
-
-        if ($status == $transaction->status) {
-            return;
+        $transaction = (new Transaction())->getTransactionByChargeId($orderCode);
+        if (
+            !$transaction ||
+            $transaction->payment_method != $this->method ||
+            in_array($transaction->status, self::SETTLED_STATUSES, true)
+        ) {
+            return null;
         }
 
         $submission = (new Submission())->getSubmission($transaction->submission_id);
-
-        // This hook will be useful for the developers to do something after the payment is processed
-        do_action('wppayform/form_payment_processed', $submission->form_id, $submission, $data, $status);
-
-        if ($status == 'failed') {
-            $updateData = [
-                'charge_id' => $orderCode,
-                'status' => 'failed',
-            ];
-
-            $submissionData = array(
-                'payment_status' => $status,
-                'updated_at' => current_time('Y-m-d H:i:s')
-            );
-            $submissionModel = new Submission();
-            $submissionModel->where('id', $transaction->submission_id)->update($submissionData);
-
-            $transactionModel = new Transaction();
-            $data = array(
-                'status' => $status,
-                'updated_at' => current_time('Y-m-d H:i:s')
-            );
-            $transactionModel->where('id', $transaction->id)->update($data);
-
-            $transaction = $transactionModel->getTransaction($transaction->id);
-            SubmissionActivity::createActivity(array(
-                'form_id' => $transaction->form_id,
-                'submission_id' => $transaction->submission_id,
-                'type' => 'info',
-                'created_by' => 'PayForm Bot',
-                'content' => sprintf(__('Transaction Marked as failed', 'vivawallet-payment-for-paymattic'))
-            ));
-            return;
+        if (!$submission) {
+            return null;
         }
 
-        // get the real transaction id from the $data received from vivawallet
-        $transactionId = Arr::get($data, 't');
+        if ($transaction->payment_mode != $this->getPaymentMode()) {
+            $this->logUnconfirmedPayment($submission, 'mode', sprintf(
+                /* translators: 1: Viva transaction ID, 2: payment mode of the submission */
+                __('VivaWallet transaction %1$s was not verified, because this submission was made in %2$s mode and the VivaWallet settings now use a different mode.', 'vivawallet-payment-for-paymattic'),
+                $vivaTransactionId,
+                $transaction->payment_mode
+            ));
+            return null;
+        }
 
-        // Get accessToken to verify the transaction
-        $response = (new API())->makeApiCall('connect/token', [], $submission->form_id, 'POST', true, '');
-      
-        if (isset($response['access_token'])) {
-            $payment = (new API())->makeApiCall('/checkout/v2/transactions/' . $transactionId, [], $submission->form_id, 'GET', false, $response['access_token']);
-            if (isset($payment['error'])) {
-                do_action('wppayform_log_data', [
-                    'form_id' => $submission->form_id,
-                    'submission_id' => $submission->id,
-                    'type' => 'info',
-                    'created_by' => 'PayForm Bot',
-                    'content' => $payment['error']
-                ]);
-                return;
-            } else {
-                // payment varified. make payment paid
-                $updateData = [
-                    'charge_id' => $transactionId,
-                    'payment_note' => maybe_serialize($data),
-                    'status' => $status,
-                    'updated_at' => current_time('mysql')
-                ];
-            
-                do_action('wppayform/form_submission_activity_start', $transaction->form_id);
-                $this->markAsPaid($status, $updateData, $transaction);
-            }
-        } else {
-            do_action('wppayform_log_data', [
-                'form_id' => $submission->form_id,
-                'submission_id' => $submission->id,
-                'type' => 'info',
-                'created_by' => 'PayForm Bot',
-                'content' => $response['error']
-            ]);
+        $payment = (new API())->getTransaction($vivaTransactionId);
+        if (is_wp_error($payment)) {
+            $this->logUnconfirmedPayment($submission, 'lookup', sprintf(
+                /* translators: 1: Viva transaction ID, 2: error message */
+                __('VivaWallet transaction %1$s could not be verified: %2$s. The payment status was not changed.', 'vivawallet-payment-for-paymattic'),
+                $vivaTransactionId,
+                sanitize_text_field($payment->get_error_message())
+            ));
+            return $payment;
+        }
+
+        // handleRedirect() saves the order code as charge_id. This links the payment to one submission.
+        if ((string) $payment['orderCode'] !== (string) $transaction->charge_id) {
+            return null;
+        }
+
+        $updateData = [
+            'charge_id'    => $vivaTransactionId,
+            'payment_note' => maybe_serialize($payment),
+            'card_last_4'  => substr((string) Arr::get($payment, 'cardNumber'), -4),
+            'updated_at'   => current_time('mysql')
+        ];
+
+        if ($payment['statusId'] === 'E') {
+            // Keep the order code, because the customer can still pay this order.
+            $updateData['charge_id'] = $orderCode;
+            $this->updatePaymentStatus('failed', $updateData, $transaction, $payment);
+            return null;
+        }
+
+        if ($payment['statusId'] === 'A') {
+            // Not final. The error makes Viva send the webhook again.
+            return new \WP_Error('vivawallet_payment_in_progress', 'The VivaWallet payment is in progress');
+        }
+
+        if ($payment['statusId'] !== 'F') {
+            return null;
+        }
+
+        $paidAmount = (int) round((float) Arr::get($payment, 'amount') * 100);
+        $paidCurrency = (int) Arr::get($payment, 'currencyCode');
+
+        if (
+            in_array((int) Arr::get($payment, 'transactionTypeId'), self::NON_PAYMENT_TYPES, true) ||
+            $paidCurrency !== $this->getCurrencyCode($submission->currency) ||
+            $paidAmount < (int) $transaction->payment_total
+        ) {
+            $this->logUnconfirmedPayment($submission, 'mismatch', sprintf(
+                /* translators: 1: Viva transaction ID, 2: Viva transaction type, 3: amount, 4: ISO 4217 currency number, 5: expected amount, 6: expected currency */
+                __('VivaWallet transaction %1$s (type %2$d, %3$s in currency %4$d) does not match the expected payment of %5$s %6$s. The payment was not confirmed.', 'vivawallet-payment-for-paymattic'),
+                $vivaTransactionId,
+                (int) Arr::get($payment, 'transactionTypeId'),
+                number_format($paidAmount / 100, 2, '.', ''),
+                $paidCurrency,
+                number_format($transaction->payment_total / 100, 2, '.', ''),
+                $submission->currency
+            ));
+            return null;
+        }
+
+        $this->updatePaymentStatus('paid', $updateData, $transaction, $payment);
+        return null;
+    }
+
+    private function logUnconfirmedPayment($submission, $reason, $content)
+    {
+        // Anyone who knows an order code can repeat the request. Add one note an hour for each reason.
+        $key = 'wpf_vivawallet_note_' . $reason . '_' . $submission->id;
+        if (get_transient($key)) {
             return;
-        } 
+        }
+        set_transient($key, 1, HOUR_IN_SECONDS);
+
+        do_action('wppayform_log_data', [
+            'form_id'       => $submission->form_id,
+            'submission_id' => $submission->id,
+            'type'          => 'activity',
+            'created_by'    => 'Paymattic BOT',
+            'title'         => 'vivawallet Payment Not Confirmed',
+            'content'       => $content
+        ]);
     }
 
     public function handleRefund($refundAmount, $submission, $vendorTransaction)
@@ -534,78 +488,76 @@ class VivaWalletProcessor
         return $transaction;
     }
 
-    public function markAsPaid($status, $updateData, $transaction)
+    /**
+     * @param string $status  'paid' or 'failed', from a verified Viva response
+     * @param array  $payment The verified Viva response
+     */
+    private function updatePaymentStatus($status, $updateData, $transaction, $payment)
     {
         $submissionModel = new Submission();
         $submission = $submissionModel->getSubmission($transaction->submission_id);
+        $lockedStatuses = array_merge(self::SETTLED_STATUSES, [$status]);
 
+        $updateData['status'] = $status;
         $formDataRaw = $submission->form_data_raw;
         $formDataRaw['vivawallet_ipn_data'] = $updateData;
-        $submissionData = array(
-            'payment_status' => $status,
-            'form_data_raw' => maybe_serialize($formDataRaw),
-            'updated_at' => current_time('Y-m-d H:i:s')
-        );
 
-        $submissionModel->where('id', $transaction->submission_id)->update($submissionData);
+        // The return URL and the webhook can run at the same time. Only the request that
+        // changes this row continues, so the payment hooks fire one time.
+        $claimed = $submissionModel->where('id', $transaction->submission_id)
+            ->whereNotIn('payment_status', $lockedStatuses)
+            ->update(array(
+                'payment_status' => $status,
+                'form_data_raw'  => maybe_serialize($formDataRaw),
+                'updated_at'     => current_time('Y-m-d H:i:s')
+            ));
 
         $transactionModel = new Transaction();
-        $data = array(
-            'charge_id' => $updateData['charge_id'],
-            'payment_note' => $updateData['payment_note'],
-            'status' => $status,
-            'updated_at' => current_time('Y-m-d H:i:s')
-        );
-        $transactionModel->where('id', $transaction->id)->update($data);
+        $transactionModel->where('id', $transaction->id)
+            ->whereNotIn('status', $lockedStatuses)
+            ->update(array(
+                'charge_id'    => $updateData['charge_id'],
+                'payment_note' => $updateData['payment_note'],
+                'status'       => $status,
+                'updated_at'   => current_time('Y-m-d H:i:s')
+            ));
 
+        if (!$claimed) {
+            return;
+        }
+
+        $submission = $submissionModel->getSubmission($transaction->submission_id);
         $transaction = $transactionModel->getTransaction($transaction->id);
+
+        // Pro registers the email notifications of the form on this hook.
+        do_action('wppayform/form_submission_activity_start', $transaction->form_id);
+
+        if ($status === 'paid') {
+            /* translators: %s: Viva transaction ID */
+            $content = sprintf(__('Transaction Marked as paid and vivawallet Transaction ID: %s', 'vivawallet-payment-for-paymattic'), $updateData['charge_id']);
+        } else {
+            $content = __('Transaction Marked as failed', 'vivawallet-payment-for-paymattic');
+        }
+
         SubmissionActivity::createActivity(array(
             'form_id' => $transaction->form_id,
             'submission_id' => $transaction->submission_id,
             'type' => 'info',
             'created_by' => 'PayForm Bot',
-            'content' => sprintf(__('Transaction Marked as paid and vivawallet Transaction ID: %s', 'vivawallet-payment-for-paymattic'), $data['charge_id'])
+            'content' => $content
         ));
+
+        // This hook will be useful for the developers to do something after the payment is processed
+        do_action('wppayform/form_payment_processed', $transaction->form_id, $submission, $payment, $status);
+
+        if ($status === 'failed') {
+            do_action('wppayform/form_payment_failed_vivawallet', $submission, $transaction, $transaction->form_id, $updateData);
+            do_action('wppayform/form_payment_failed', $submission, $transaction->form_id, $transaction, $this->method);
+            return;
+        }
 
         do_action('wppayform/form_payment_success_vivawallet', $submission, $transaction, $transaction->form_id, $updateData);
         do_action('wppayform/form_payment_success', $submission, $transaction, $transaction->form_id, $updateData);
-    }
-
-    public function markAsFailed($status, $updateData, $transaction)
-    {
-        $submissionModel = new Submission();
-        $submission = $submissionModel->getSubmission($transaction->submission_id);
-
-        $formDataRaw = $submission->form_data_raw;
-        $formDataRaw['vivawallet_ipn_data'] = $updateData;
-        $submissionData = array(
-            'payment_status' => $status,
-            'form_data_raw' => maybe_serialize($formDataRaw),
-            'updated_at' => current_time('Y-m-d H:i:s')
-        );
-
-        $submissionModel->where('id', $transaction->submission_id)->update($submissionData);
-
-        $transactionModel = new Transaction();
-        $data = array(
-            'charge_id' => $updateData['charge_id'],
-            'payment_note' => $updateData['payment_note'],
-            'status' => $status,
-            'updated_at' => current_time('Y-m-d H:i:s')
-        );
-        $transactionModel->where('id', $transaction->id)->update($data);
-
-        $transaction = $transactionModel->getTransaction($transaction->id);
-        SubmissionActivity::createActivity(array(
-            'form_id' => $transaction->form_id,
-            'submission_id' => $transaction->submission_id,
-            'type' => 'info',
-            'created_by' => 'PayForm Bot',
-            'content' => sprintf(__('Transaction Marked as failed', 'vivawallet-payment-for-paymattic'))
-        ));
-
-        do_action('wppayform/form_payment_failed_vivawallet', $submission, $transaction, $transaction->form_id, $updateData);
-        do_action('wppayform/form_payment_failed', $submission, $transaction, $transaction->form_id, $updateData);
     }
 
     public function validateSubscription($paymentItems)
