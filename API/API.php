@@ -15,8 +15,10 @@ class API
 {
     public function init()
     {
-        $this->verifyIPN();
+        // The addon starts on init. Wait until all payment listeners are registered.
+        add_action('wp_loaded', array($this, 'verifyIPN'));
     }
+
     public function verifyIPN()
     {
         if (!isset($_REQUEST['wpf_vivawallet_listener'])) {
@@ -28,37 +30,67 @@ class API
             $this->getWebhookVerificationKey();
         }
 
-        // Set initial post data to empty string
-        $post_data = '';
+        $body = json_decode(file_get_contents('php://input'));
 
-        $post_data = @file_get_contents('php://input');
-
-        $body = json_decode($post_data);
-
-        error_log(print_r($body, true));
-        // commented out for now, will handle the IPN later
         $this->handleIpn($body);
         exit(200);
     }
 
     protected function handleIpn($data)
     {
-        if (empty($data)) {
+        if (empty($data->EventTypeId)) {
             return;
         }
-
-        if(!$data->EventTypeId)  {
-            return;
-        }
-        $eventId = intval($data->EventTypeId);
 
         // now only handles Transaction Payment Created event
-        if($eventId == 1796) {
-            do_action('wppayform/payment_success_vivawallet', $data->EventData);
-        } else {
+        if (intval($data->EventTypeId) != 1796) {
             do_action('wppayform/payment_failed_vivawallet', $data);
+            return;
         }
-        // implements the logic to handle the IPN if needed, now its not implemented
+
+        if (!isset($data->EventData->TransactionId, $data->EventData->OrderCode)) {
+            return;
+        }
+
+        // The payload is not signed. Use only the IDs, and get the payment from the Viva API.
+        $result = (new VivaWalletProcessor())->confirmPayment($data->EventData->TransactionId, $data->EventData->OrderCode);
+
+        if (is_wp_error($result)) {
+            // An error status lets Viva send the webhook again.
+            wp_send_json_error(['message' => 'Payment verification failed'], 500);
+        }
+    }
+
+    /**
+     * @param string $transactionId Viva transaction UUID. The caller must validate it.
+     * @return array|\WP_Error
+     */
+    public function getTransaction($transactionId)
+    {
+        $token = $this->makeApiCall('connect/token', [], false, 'POST', true, '');
+        if (empty($token['access_token'])) {
+            return new \WP_Error('vivawallet_no_access_token', 'Could not get a VivaWallet access token');
+        }
+
+        $keys = (new VivaWalletSettings())->getApiKeys();
+        $endPoint = $keys['payment_mode'] == 'live' ? 'https://api.vivapayments.com/' : 'https://demo-api.vivapayments.com/';
+
+        $response = wp_remote_get($endPoint . 'checkout/v2/transactions/' . $transactionId, [
+            'headers' => [
+                'Content-Type'  => 'application/json',
+                'Authorization' => 'Bearer ' . $token['access_token']
+            ]
+        ]);
+        if (is_wp_error($response)) {
+            return $response;
+        }
+
+        $payment = json_decode(wp_remote_retrieve_body($response), true);
+        if (wp_remote_retrieve_response_code($response) != 200 || !isset($payment['orderCode'], $payment['statusId'])) {
+            return new \WP_Error('vivawallet_invalid_response', 'Invalid VivaWallet API response');
+        }
+
+        return $payment;
     }
 
     public function makeApiCall($path, $args, $formId, $method = 'GET', $accessTokenReq = false, $accessToken = null)
